@@ -8,7 +8,7 @@
  Project   : Discordbot
  Author    : KIWI JAKE
  Created   : Sat May 16 2026
- Modified  : Wed Oct 28 2026
+ Modified  : Tue Dec 01 2026
 ===============================================================
 '''
 
@@ -23,6 +23,7 @@ from google.genai import types
 
 from memory import Memory, MAX_FACTS_PER_USER
 from prompts import SYSTEM_PROMPT
+from reaction_roles import ReactionRoles
 
 load_dotenv()
 
@@ -40,9 +41,33 @@ memory = Memory(os.getenv("MEMORY_DB", "memory.db"))
 
 intents = discord.Intents.default()
 intents.message_content = True
+# Reaction roles use raw reaction events, which only need the guilds + reactions
+# intents. Both are already part of default(); they are set here to make that
+# explicit. The privileged Server Members intent is NOT needed (uncached
+# members are fetched from the API), so it stays off.
+intents.guilds = True
+intents.reactions = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
 _last_reply: dict[int, float] = {}
+
+
+async def setup_hook():
+    """Runs once per start, before the bot connects (on_ready can fire again
+    after a reconnect, so setup that must happen once lives here)."""
+    if bot.get_cog("ReactionRoles") is None:
+        try:
+            await bot.add_cog(ReactionRoles(bot, memory))
+        except Exception as e:  # the AI part of the bot should still start
+            print(f"[error] Reaction roles failed to load: {type(e).__name__}: {e}")
+    try:
+        synced = await bot.tree.sync()  # registers the slash commands with Discord
+        print(f"Synced {len(synced)} slash command(s)")
+    except discord.HTTPException as e:
+        print(f"[error] Could not sync slash commands: {e}")
+
+
+bot.setup_hook = setup_hook
 
 
 # ---------- helpers ----------

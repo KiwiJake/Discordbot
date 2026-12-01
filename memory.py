@@ -5,6 +5,9 @@
  Purpose   : Persistent memory for the bot (SQLite)
 ===============================================================
 
+This file also stores the reaction-role settings (see reaction_roles.py)
+in the same database.
+
 Two kinds of memory:
   1. Conversation history - the last few messages per channel, so the bot
      can follow a chat. Old rows are pruned automatically.
@@ -60,6 +63,21 @@ class Memory:
                     ts       REAL    NOT NULL
                 );
                 CREATE INDEX IF NOT EXISTS idx_facts_user ON facts (user_id);
+
+                CREATE TABLE IF NOT EXISTS reaction_roles (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id    INTEGER NOT NULL,
+                    channel_id  INTEGER NOT NULL,
+                    message_id  INTEGER NOT NULL,
+                    emoji       TEXT    NOT NULL,      -- unicode emoji or <:name:id>
+                    role_id     INTEGER NOT NULL,
+                    created_at  REAL    NOT NULL,
+                    UNIQUE (message_id, emoji)
+                );
+                CREATE INDEX IF NOT EXISTS idx_reaction_roles_message
+                    ON reaction_roles (message_id);
+                CREATE INDEX IF NOT EXISTS idx_reaction_roles_guild
+                    ON reaction_roles (guild_id);
                 """
             )
 
@@ -168,3 +186,92 @@ class Memory:
 
     async def forget_all(self, user_id: int) -> int:
         return await self._run(self._forget_all, user_id)
+
+    # ---------- reaction roles ----------
+    # One row = "reacting with <emoji> on <message_id> gives <role_id>".
+    # These can raise sqlite3.Error; reaction_roles.py catches it.
+
+    _RR_COLUMNS = "id, guild_id, channel_id, message_id, emoji, role_id, created_at"
+
+    def _add_reaction_role(self, guild_id, channel_id, message_id, emoji, role_id):
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "INSERT INTO reaction_roles "
+                    "(guild_id, channel_id, message_id, emoji, role_id, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (guild_id, channel_id, message_id, emoji, role_id, time.time()),
+                )
+        except sqlite3.IntegrityError:
+            return False  # that message + emoji is already configured
+        return True
+
+    async def add_reaction_role(self, guild_id: int, channel_id: int,
+                                message_id: int, emoji: str, role_id: int) -> bool:
+        """Returns False if this message + emoji already exists."""
+        return await self._run(
+            self._add_reaction_role, guild_id, channel_id, message_id, emoji, role_id
+        )
+
+    def _get_reaction_roles_for_message(self, message_id):
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {self._RR_COLUMNS} FROM reaction_roles WHERE message_id = ?",
+                (message_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    async def get_reaction_roles_for_message(self, message_id: int) -> list[dict]:
+        return await self._run(self._get_reaction_roles_for_message, message_id)
+
+    def _get_reaction_roles(self, guild_id):
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {self._RR_COLUMNS} FROM reaction_roles "
+                "WHERE guild_id = ? ORDER BY id",
+                (guild_id,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    async def get_reaction_roles(self, guild_id: int) -> list[dict]:
+        return await self._run(self._get_reaction_roles, guild_id)
+
+    def _delete_reaction_role(self, guild_id, message_id):
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT {self._RR_COLUMNS} FROM reaction_roles "
+                "WHERE guild_id = ? AND message_id = ?",
+                (guild_id, message_id),
+            ).fetchall()
+            conn.execute(
+                "DELETE FROM reaction_roles WHERE guild_id = ? AND message_id = ?",
+                (guild_id, message_id),
+            )
+        return [dict(r) for r in rows]
+
+    async def delete_reaction_role(self, guild_id: int, message_id: int) -> list[dict]:
+        """Removes the config(s) for a message in one server. Returns the removed rows."""
+        return await self._run(self._delete_reaction_role, guild_id, message_id)
+
+    def _delete_reaction_roles_for_messages(self, message_ids):
+        with self._connect() as conn:
+            conn.executemany(
+                "DELETE FROM reaction_roles WHERE message_id = ?",
+                [(m,) for m in message_ids],
+            )
+            return conn.total_changes
+
+    async def delete_reaction_roles_for_messages(self, message_ids: list[int]) -> int:
+        """Used when Discord tells us announcement messages were deleted."""
+        return await self._run(self._delete_reaction_roles_for_messages, list(message_ids))
+
+    def _delete_reaction_roles_for_channel(self, channel_id):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM reaction_roles WHERE channel_id = ?", (channel_id,)
+            )
+            return cur.rowcount
+
+    async def delete_reaction_roles_for_channel(self, channel_id: int) -> int:
+        """Used when a channel (or thread) holding announcements is deleted."""
+        return await self._run(self._delete_reaction_roles_for_channel, channel_id)
