@@ -78,6 +78,32 @@ class Memory:
                     ON reaction_roles (message_id);
                 CREATE INDEX IF NOT EXISTS idx_reaction_roles_guild
                     ON reaction_roles (guild_id);
+
+                CREATE TABLE IF NOT EXISTS settings (
+                    key    TEXT PRIMARY KEY,
+                    value  TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS onboarding_questions (
+                    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id    INTEGER NOT NULL,
+                    title       TEXT    NOT NULL,
+                    multiple    INTEGER NOT NULL DEFAULT 1,   -- 1 = choose all that apply
+                    created_at  REAL    NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_onboarding_questions_guild
+                    ON onboarding_questions (guild_id, id);
+
+                CREATE TABLE IF NOT EXISTS onboarding_options (
+                    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+                    question_id  INTEGER NOT NULL,
+                    label        TEXT    NOT NULL,
+                    emoji        TEXT,                        -- unicode emoji or <:name:id>
+                    role_id      INTEGER NOT NULL,
+                    created_at   REAL    NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_onboarding_options_question
+                    ON onboarding_options (question_id, id);
                 """
             )
 
@@ -275,3 +301,146 @@ class Memory:
     async def delete_reaction_roles_for_channel(self, channel_id: int) -> int:
         """Used when a channel (or thread) holding announcements is deleted."""
         return await self._run(self._delete_reaction_roles_for_channel, channel_id)
+
+    # ---------- settings (small key/value store) ----------
+
+    def _get_setting(self, key):
+        with self._connect() as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else None
+
+    async def get_setting(self, key: str) -> str | None:
+        return await self._run(self._get_setting, key)
+
+    def _set_setting(self, key, value):
+        with self._connect() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, value),
+            )
+
+    async def set_setting(self, key: str, value: str) -> None:
+        await self._run(self._set_setting, key, value)
+
+    def _delete_setting(self, key):
+        with self._connect() as conn:
+            conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+    async def delete_setting(self, key: str) -> None:
+        await self._run(self._delete_setting, key)
+
+    # ---------- onboarding (questions -> options -> roles) ----------
+    # A question belongs to one server and has up to 20 options. Each option
+    # hands out one role. These can raise sqlite3.Error; onboarding.py catches it.
+
+    def _add_onboarding_question(self, guild_id, title, multiple):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "INSERT INTO onboarding_questions (guild_id, title, multiple, created_at) "
+                "VALUES (?, ?, ?, ?)",
+                (guild_id, title, 1 if multiple else 0, time.time()),
+            )
+            return cur.lastrowid
+
+    async def add_onboarding_question(self, guild_id: int, title: str, multiple: bool) -> int:
+        return await self._run(self._add_onboarding_question, guild_id, title, multiple)
+
+    def _delete_onboarding_question(self, guild_id, question_id):
+        with self._connect() as conn:
+            found = conn.execute(
+                "SELECT 1 FROM onboarding_questions WHERE id = ? AND guild_id = ?",
+                (question_id, guild_id),
+            ).fetchone()
+            if not found:
+                return False
+            conn.execute("DELETE FROM onboarding_options WHERE question_id = ?", (question_id,))
+            conn.execute("DELETE FROM onboarding_questions WHERE id = ?", (question_id,))
+            return True
+
+    async def delete_onboarding_question(self, guild_id: int, question_id: int) -> bool:
+        """Deletes the question and all its options. False if it isn't in that server."""
+        return await self._run(self._delete_onboarding_question, guild_id, question_id)
+
+    def _add_onboarding_option(self, guild_id, question_id, label, emoji, role_id, max_options):
+        with self._connect() as conn:
+            found = conn.execute(
+                "SELECT 1 FROM onboarding_questions WHERE id = ? AND guild_id = ?",
+                (question_id, guild_id),
+            ).fetchone()
+            if not found:
+                return "no_question"
+            count = conn.execute(
+                "SELECT COUNT(*) FROM onboarding_options WHERE question_id = ?", (question_id,)
+            ).fetchone()[0]
+            if count >= max_options:
+                return "full"
+            dupe = conn.execute(
+                "SELECT 1 FROM onboarding_options WHERE question_id = ? AND role_id = ?",
+                (question_id, role_id),
+            ).fetchone()
+            if dupe:
+                return "duplicate"
+            conn.execute(
+                "INSERT INTO onboarding_options (question_id, label, emoji, role_id, created_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (question_id, label, emoji, role_id, time.time()),
+            )
+            return "ok"
+
+    async def add_onboarding_option(self, guild_id: int, question_id: int, label: str,
+                                    emoji: str | None, role_id: int, max_options: int = 20) -> str:
+        """Returns 'ok', 'no_question', 'full' or 'duplicate' (role already on that question)."""
+        return await self._run(
+            self._add_onboarding_option, guild_id, question_id, label, emoji, role_id, max_options
+        )
+
+    def _delete_onboarding_option(self, guild_id, option_id):
+        with self._connect() as conn:
+            found = conn.execute(
+                "SELECT o.id FROM onboarding_options o "
+                "JOIN onboarding_questions q ON q.id = o.question_id "
+                "WHERE o.id = ? AND q.guild_id = ?",
+                (option_id, guild_id),
+            ).fetchone()
+            if not found:
+                return False
+            conn.execute("DELETE FROM onboarding_options WHERE id = ?", (option_id,))
+            return True
+
+    async def delete_onboarding_option(self, guild_id: int, option_id: int) -> bool:
+        return await self._run(self._delete_onboarding_option, guild_id, option_id)
+
+    def _get_onboarding(self, guild_id):
+        """Questions in the order they were created, each with its options."""
+        with self._connect() as conn:
+            questions = [dict(r) for r in conn.execute(
+                "SELECT id, title, multiple FROM onboarding_questions "
+                "WHERE guild_id = ? ORDER BY id",
+                (guild_id,),
+            ).fetchall()]
+            for q in questions:
+                q["multiple"] = bool(q["multiple"])
+                q["options"] = [dict(r) for r in conn.execute(
+                    "SELECT id, label, emoji, role_id FROM onboarding_options "
+                    "WHERE question_id = ? ORDER BY id",
+                    (q["id"],),
+                ).fetchall()]
+        return questions
+
+    async def get_onboarding(self, guild_id: int) -> list[dict]:
+        """[{id, title, multiple, options: [{id, label, emoji, role_id}]}, ...]"""
+        return await self._run(self._get_onboarding, guild_id)
+
+    def _delete_onboarding_options_for_role(self, guild_id, role_id):
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM onboarding_options WHERE role_id = ? AND question_id IN ("
+                "  SELECT id FROM onboarding_questions WHERE guild_id = ?)",
+                (role_id, guild_id),
+            )
+            return cur.rowcount
+
+    async def delete_onboarding_options_for_role(self, guild_id: int, role_id: int) -> int:
+        """Used when a role is deleted in Discord, so no dead buttons are left."""
+        return await self._run(self._delete_onboarding_options_for_role, guild_id, role_id)
